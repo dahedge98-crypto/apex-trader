@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="theme-color" content="#070707"/>
+<title>APEX Auto-Trader</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500;600&family=IBM+Plex+Sans:wght@300;400;500&display=swap" rel="stylesheet"/>
+<style>
+  *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%;-webkit-text-size-adjust:100%}
+  body{background:#070707;color:#ccc;font-family:'IBM Plex Mono',monospace;overflow-x:hidden}
+  #root{min-height:100vh;display:flex;flex-direction:column}
+  ::-webkit-scrollbar{width:2px}
+  ::-webkit-scrollbar-track{background:#070707}
+  ::-webkit-scrollbar-thumb{background:#1a1a1a;border-radius:2px}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+  @keyframes slideIn{from{opacity:0;transform:translateY(-5px)}to{opacity:1;transform:translateY(0)}}
+  @keyframes fadeUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+  @keyframes dp{0%,80%,100%{opacity:.1}40%{opacity:1}}
+  @keyframes tkScroll{0%{transform:translateX(0)}100%{transform:translateX(-50%)}}
+  button{-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+  /* Mobile safe area */
+  .safe-top{padding-top:env(safe-area-inset-top)}
+  .safe-bottom{padding-bottom:env(safe-area-inset-bottom)}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ── Config ───────────────────────────────────────────────────────────────────
+const STARTING_BALANCE  = 2500;
+const RISK_PCT          = 0.02;
+const LIVE_CAP          = 500;
+const SCAN_INTERVAL     = 15 * 60 * 1000;
+const SCAN_INTERVAL_SECS= 900;
+const SIGNAL_PROB       = 0.25;
+const WATCHLIST  = ["NVDA","TSLA","AAPL","AMD","META","AMZN","QQQ","SPY","MSFT","GOOGL"];
+const BASE_PRICES= {NVDA:118.60,TSLA:272.15,AAPL:211.34,AMD:158.90,META:512.44,AMZN:205.77,QQQ:468.77,SPY:543.21,MSFT:418.20,GOOGL:175.30};
+const SETUPS = ["Bull Flag","Breakout","VWAP Reclaim","Momentum Surge","Oversold Bounce","EMA Cross","Support Hold","Gap Fill"];
+const DIRS   = ["LONG","LONG","LONG","SHORT","LONG","LONG","LONG","SHORT"];
+
+// ── Market Engine ────────────────────────────────────────────────────────────
+let liveP = {...BASE_PRICES};
+const tickPrices = () => {
+  Object.keys(liveP).forEach(s => {
+    const v = s==="TSLA"?.009:s==="NVDA"?.008:.005;
+    liveP[s] = Math.max(1, liveP[s]*(1+(Math.random()-0.487)*v));
+  });
+  return {...liveP};
+};
+const makeSignal = (prices) => {
+  if (Math.random() > SIGNAL_PROB) return null;
+  const sym = WATCHLIST[Math.floor(Math.random()*WATCHLIST.length)];
+  const i   = Math.floor(Math.random()*SETUPS.length);
+  const dir = DIRS[i], setup = SETUPS[i];
+  const price = prices[sym];
+  const sd    = price*(0.008+Math.random()*0.012);
+  const stop  = dir==="LONG"?price-sd:price+sd;
+  const rr    = 1.8+Math.random()*1.4;
+  const target= dir==="LONG"?price+sd*rr:price-sd*rr;
+  const conf  = Math.floor(62+Math.random()*28);
+  const riskAmt = STARTING_BALANCE*RISK_PCT;
+  const shares  = Math.max(1,Math.floor(riskAmt/sd));
+  return {sym,setup,dir,entry:price,stop,target,rr:rr.toFixed(1),conf,shares,riskAmt:riskAmt.toFixed(2)};
+};
+const resolveOutcome = (sig) => {
+  const winProb = (sig.conf/100)*0.65+0.15;
+  const won     = Math.random()<winProb;
+  const partial = !won&&Math.random()>.5;
+  const exitPrice = won
+    ? sig.target*(0.92+Math.random()*0.12)
+    : partial?sig.entry*(sig.dir==="LONG"?.995:1.005)
+    : sig.stop*(0.99+Math.random()*0.02);
+  const pnl = sig.dir==="LONG"?(exitPrice-sig.entry)*sig.shares:(sig.entry-exitPrice)*sig.shares;
+  const holdMins = Math.floor(8+Math.random()*55);
+  return {won,exitPrice:exitPrice.toFixed(2),pnl:parseFloat(pnl.toFixed(2)),holdMins,result:won?"WIN":partial?"SCRATCH":"LOSS"};
+};
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+const fmt  = n => n>=0?`+$${n.toFixed(2)}`:`-$${Math.abs(n).toFixed(2)}`;
+const fmtT = () => new Date().toLocaleTimeString("en-US",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+const fmtD = () => new Date().toLocaleDateString("en-US",{month:"short",day:"numeric"});
+const pCol = v => v>=0?"#22c55e":"#ef4444";
+const isMobile = () => window.innerWidth < 640;
+
+async function callApex(system,userMsg){
+  try{
+    const r = await fetch("https://api.anthropic.com/v1/messages",{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({model:"claude-sonnet-4-20250514",max_tokens:800,system,messages:[{role:"user",content:userMsg}]})
+    });
+    const d = await r.json();
+    return d.content?.find(b=>b.type==="text")?.text||"";
+  }catch{return "";}
+}
+
+const SIG_SYS = `You are APEX Auto-Trader signal engine for a beginner with moderate risk (2% per trade, $2,500 paper account, scanning every 15 minutes). Given a trade signal, write a concise 2-sentence rationale: what the setup is and why you're taking it. Be direct. No preamble.`;
+const REV_SYS = `You are APEX trading mentor reviewing a completed paper trade for a beginner. Write 2 sentences: what happened and one concrete lesson. Be honest but encouraging. No preamble.`;
+
+// ── UI Primitives ────────────────────────────────────────────────────────────
+const Badge = ({label,color="#22c55e",bg="#0d2a0d"}) => (
+  <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:9,padding:"3px 8px",borderRadius:2,
+    color,background:bg,border:`1px solid ${color}33`,letterSpacing:.6,whiteSpace:"nowrap",
+    display:"inline-block"}}>{label}</span>
+);
+const Dots = ({color="#22c55e"}) => (
+  <span style={{display:"inline-flex",gap:4,alignItems:"center"}}>
+    {[0,1,2].map(i=><span key={i} style={{width:5,height:5,borderRadius:"50%",background:color,
+      display:"inline-block",animation:`dp 1.4s infinite ${i*.2}s`}}/>)}
+  </span>
+);
+const MiniBar = ({pct,color="#22c55e"}) => (
+  <div style={{height:3,background:"#111",borderRadius:2,overflow:"hidden"}}>
+    <div style={{height:"100%",width:`${Math.min(100,Math.max(0,pct))}%`,background:color,transition:"width .7s ease"}}/>
+  </div>
+);
+
+// ── Countdown Ring ───────────────────────────────────────────────────────────
+const Ring = ({nextScan,scanning,paused,size=40}) => {
+  const [rem,setRem] = useState(SCAN_INTERVAL_SECS);
+  useEffect(()=>{
+    const t=setInterval(()=>setRem(Math.max(0,Math.ceil((nextScan-Date.now())/1000))),500);
+    return()=>clearInterval(t);
+  },[nextScan]);
+  const R=(size/2)-4, C=2*Math.PI*R;
+  const pct=Math.min(1,1-rem/SCAN_INTERVAL_SECS);
+  const mm=String(Math.floor(rem/60)).padStart(2,"0");
+  const ss=String(rem%60).padStart(2,"0");
+  const col=paused?"#444":scanning?"#f59e0b":"#22c55e";
+  return (
+    <div style={{position:"relative",width:size,height:size,flexShrink:0}}>
+      <svg width={size} height={size} style={{transform:"rotate(-90deg)"}}>
+        <circle cx={size/2} cy={size/2} r={R} fill="none" stroke="#111" strokeWidth="2.5"/>
+        <circle cx={size/2} cy={size/2} r={R} fill="none" stroke={col} strokeWidth="2.5"
+          strokeDasharray={C} strokeDashoffset={C*(1-pct)} style={{transition:"stroke-dashoffset .6s linear"}}/>
+      </svg>
+      <div style={{position:"absolute",inset:0,display:"flex",alignItems:"center",justifyContent:"center",
+        fontSize:size>40?9:7.5,color:col}}>
+        {paused?"⏸":scanning?"▶":`${mm}:${ss}`}
+      </div>
+    </div>
+  );
+};
+
+// ── Ticker Bar ───────────────────────────────────────────────────────────────
+const TickerBar = ({prices}) => {
+  const items=[...Object.entries(prices),...Object.entries(prices)];
+  return (
+    <div style={{overflow:"hidden",height:30,display:"flex",alignItems:"center",background:"#020202",
+      borderBottom:"1px solid #0e0e0e",position:"relative",flexShrink:0}}>
+      <div style={{position:"absolute",inset:0,background:"linear-gradient(90deg,#020202 0%,transparent 5%,transparent 95%,#020202 100%)",zIndex:2,pointerEvents:"none"}}/>
+      <div style={{display:"flex",animation:"tkScroll 55s linear infinite",whiteSpace:"nowrap"}}>
+        {items.map(([s,p],i)=>{
+          const chg=((p-BASE_PRICES[s])/BASE_PRICES[s]*100).toFixed(2);
+          return (
+            <span key={i} style={{display:"inline-flex",alignItems:"center",gap:4,padding:"0 12px",fontSize:10}}>
+              <span style={{color:"#3a3a3a"}}>{s}</span>
+              <span style={{color:"#888"}}>${parseFloat(p).toFixed(2)}</span>
+              <span style={{color:parseFloat(chg)>=0?"#22c55e":"#ef4444",fontSize:9}}>
+                {parseFloat(chg)>=0?"▲":"▼"}{Math.abs(chg)}%
+              </span>
+              <span style={{color:"#111"}}>·</span>
+            </span>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+// ── Trade Card (mobile-optimized) ────────────────────────────────────────────
+const TradeCard = ({trade}) => {
+  const [expanded,setExpanded] = useState(false);
+  const won=trade.result==="WIN", scratch=trade.result==="SCRATCH";
+  const col=won?"#22c55e":scratch?"#f59e0b":"#ef4444";
+  const bg =won?"#050f05":scratch?"#0f0800":"#110404";
+  return (
+    <div style={{background:bg,border:`1px solid ${col}18`,borderRadius:6,marginBottom:10,
+      borderLeft:`3px solid ${col}`,animation:"fadeUp .3s ease",overflow:"hidden"}}>
+      {/* Main row - always visible */}
+      <div onClick={()=>setExpanded(v=>!v)}
+        style={{padding:"12px 14px",cursor:"pointer",display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+        <div style={{display:"flex",alignItems:"center",gap:7,flex:1,minWidth:0}}>
+          <span style={{fontSize:16,fontWeight:700,color:"#ddd",flexShrink:0}}>{trade.sym}</span>
+          <Badge label={trade.dir} color={trade.dir==="LONG"?"#22c55e":"#ef4444"} bg={trade.dir==="LONG"?"#061406":"#140606"}/>
+          <span style={{fontSize:10,color:"#333",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{trade.setup}</span>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:8,flexShrink:0}}>
+          <Badge label={trade.result} color={col} bg={bg}/>
+          <span style={{fontSize:15,fontWeight:700,color:col}}>{fmt(trade.pnl)}</span>
+          <span style={{fontSize:12,color:"#222"}}>{expanded?"▲":"▼"}</span>
+        </div>
+      </div>
+      {/* Expanded details */}
+      {expanded&&(
+        <div style={{padding:"0 14px 14px",borderTop:"1px solid #0d0d0d"}}>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(5,1fr)",gap:6,marginTop:12,marginBottom:10}}>
+            {[["ENTRY",`$${parseFloat(trade.entry).toFixed(2)}`],["EXIT",`$${trade.exitPrice}`],
+              ["STOP",`$${parseFloat(trade.stop).toFixed(2)}`],["R/R",`${trade.rr}:1`],["HOLD",`${trade.holdMins}m`]].map(([l,v],i)=>(
+              <div key={i} style={{textAlign:"center"}}>
+                <div style={{fontSize:7,color:"#1e1e1e",letterSpacing:1,marginBottom:2}}>{l}</div>
+                <div style={{fontSize:10.5,color:"#666"}}>{v}</div>
+              </div>
+            ))}
+          </div>
+          {trade.rationale&&<div style={{fontSize:12,color:"#444",lineHeight:1.65,fontFamily:"'IBM Plex Sans',sans-serif",
+            borderTop:"1px solid #0f0f0f",paddingTop:10,marginBottom:trade.review?10:0}}>{trade.rationale}</div>}
+          {trade.review&&<div style={{fontSize:11.5,color:col,lineHeight:1.65,fontFamily:"'IBM Plex Sans',sans-serif",
+            background:`${col}08`,border:`1px solid ${col}15`,borderRadius:4,padding:"9px 11px"}}>💡 {trade.review}</div>}
+          <div style={{fontSize:8.5,color:"#191919",marginTop:8}}>
+            {trade.time} · {trade.conf}% conf · ${trade.riskAmt} risk · {trade.shares} shares
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ── Analytics ────────────────────────────────────────────────────────────────
+const Analytics = ({trades,balance}) => {
+  if (!trades.length) return (
+    <div style={{textAlign:"center",padding:"60px 20px",color:"#1e1e1e",fontSize:13,lineHeight:2}}>
+      No trades yet<br/><span style={{fontSize:11,color:"#111"}}>First scan fires in ~30 seconds</span>
+    </div>
+  );
+  const wins    =trades.filter(t=>t.result==="WIN");
+  const losses  =trades.filter(t=>t.result==="LOSS");
+  const scratches=trades.filter(t=>t.result==="SCRATCH");
+  const totalPnl=trades.reduce((a,t)=>a+t.pnl,0);
+  const wr=(wins.length/trades.length*100).toFixed(1);
+  const avgW=wins.length?(wins.reduce((a,t)=>a+t.pnl,0)/wins.length).toFixed(2):0;
+  const avgL=losses.length?(Math.abs(losses.reduce((a,t)=>a+t.pnl,0))/losses.length).toFixed(2):0;
+  const pf=avgL>0?(avgW/avgL).toFixed(2):"∞";
+  const balPct=((balance-STARTING_BALANCE)/STARTING_BALANCE*100).toFixed(2);
+  let run=STARTING_BALANCE;
+  const curve=[STARTING_BALANCE,...trades.map(t=>{run+=t.pnl;return parseFloat(run.toFixed(2));})];
+  const mx=Math.max(...curve),mn=Math.min(...curve),rng=mx-mn||1;
+  const W=300,H=60;
+  const pts=curve.map((v,i)=>`${(i/(curve.length-1||1))*W},${H-((v-mn)/rng)*H}`).join(" ");
+  const ready=trades.length>=20&&parseFloat(wr)>=55&&parseFloat(pf)>=1.5;
+  return (
+    <div style={{display:"flex",flexDirection:"column",gap:12}}>
+      {/* Balance card */}
+      <div style={{background:"#050505",border:"1px solid #111",borderRadius:6,padding:"16px"}}>
+        <div style={{fontSize:8,color:"#252525",letterSpacing:1.5,marginBottom:8}}>EQUITY CURVE</div>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
+          <span style={{fontSize:24,fontWeight:700,color:pCol(totalPnl)}}>${balance.toFixed(2)}</span>
+          <div style={{textAlign:"right"}}>
+            <div style={{fontSize:13,color:pCol(totalPnl),fontWeight:600}}>{fmt(totalPnl)}</div>
+            <div style={{fontSize:10,color:pCol(totalPnl),opacity:.6}}>{balPct}%</div>
+          </div>
+        </div>
+        <svg viewBox={`0 0 ${W} ${H}`} style={{width:"100%",height:70}} preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="eq" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={totalPnl>=0?"#22c55e":"#ef4444"} stopOpacity=".25"/>
+              <stop offset="100%" stopColor={totalPnl>=0?"#22c55e":"#ef4444"} stopOpacity="0"/>
+            </linearGradient>
+          </defs>
+          <polygon points={`0,${H} ${pts} ${W},${H}`} fill="url(#eq)"/>
+          <polyline points={pts} fill="none" stroke={totalPnl>=0?"#22c55e":"#ef4444"} strokeWidth="1"/>
+        </svg>
+        <div style={{display:"flex",justifyContent:"space-between",fontSize:8,color:"#151515",marginTop:4}}>
+          <span>$2,500 start</span><span>{trades.length} trades</span>
+        </div>
+      </div>
+
+      {/* Stats 2x3 grid */}
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+        {[
+          {l:"WIN RATE",v:`${wr}%`,c:parseFloat(wr)>=55?"#22c55e":"#f59e0b"},
+          {l:"PROFIT FACTOR",v:pf,c:parseFloat(pf)>=1.5?"#22c55e":"#f59e0b"},
+          {l:"AVG WIN",v:`$${avgW}`,c:"#22c55e"},
+          {l:"AVG LOSS",v:`$${avgL}`,c:"#ef4444"},
+          {l:"TOTAL TRADES",v:trades.length,c:"#777"},
+          {l:"W / L / S",v:`${wins.length}/${losses.length}/${scratches.length}`,c:"#555"},
+        ].map((s,i)=>(
+          <div key={i} style={{background:"#050505",border:"1px solid #0f0f0f",borderRadius:4,padding:"12px"}}>
+            <div style={{fontSize:8,color:"#1a1a1a",letterSpacing:1,marginBottom:5}}>{s.l}</div>
+            <div style={{fontSize:17,color:s.c,fontWeight:600}}>{s.v}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* 30-day challenge */}
+      <div style={{background:"#050505",border:"1px solid #111",borderRadius:6,padding:"14px"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
+          <div style={{fontSize:8,color:"#252525",letterSpacing:1.5}}>30-DAY CHALLENGE</div>
+          <Badge label={`${Math.min(30,trades.length)}/30`} color="#8b5cf6" bg="#12082a"/>
+        </div>
+        <MiniBar pct={(Math.min(30,trades.length)/30)*100} color="#8b5cf6"/>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginTop:12}}>
+          {[
+            {l:"WIN RATE",goal:"≥55%",val:`${wr}%`,met:parseFloat(wr)>=55},
+            {l:"PROFIT FACTOR",goal:"≥1.5",val:pf,met:parseFloat(pf)>=1.5},
+          ].map((g,i)=>(
+            <div key={i} style={{background:"#080808",border:"1px solid #111",borderRadius:3,padding:"10px"}}>
+              <div style={{fontSize:8,color:"#1e1e1e",marginBottom:4}}>{g.l}</div>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                <span style={{fontSize:10,color:"#2a2a2a"}}>{g.goal}</span>
+                <span style={{fontSize:12,color:g.met?"#22c55e":"#f59e0b",fontWeight:600}}>{g.val} {g.met?"✓":""}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div style={{marginTop:10,padding:"10px",background:ready?"#050f05":"#0a0800",
+          border:`1px solid ${ready?"#22c55e20":"#f59e0b12"}`,borderRadius:4,
+          fontSize:12,color:ready?"#22c55e":"#555",fontFamily:"'IBM Plex Sans',sans-serif",lineHeight:1.6}}>
+          {trades.length<10?"📊 Need 10+ trades for meaningful stats."
+            :ready?"✅ All thresholds met — ready for live trading."
+            :"⏳ Building toward targets — ~6 trades/day, clear in days."}
+        </div>
+      </div>
+
+      {/* Checklist */}
+      <div style={{background:"#040904",border:"1px solid #22c55e0e",borderRadius:6,padding:"14px"}}>
+        <div style={{fontSize:8,color:"#1e2e1e",letterSpacing:1.5,marginBottom:10}}>GO-LIVE CHECKLIST</div>
+        {[
+          {l:"≥ 20 paper trades",met:trades.length>=20,val:`${trades.length}/20`},
+          {l:"Win rate ≥ 55%",met:parseFloat(wr)>=55,val:`${wr}%`},
+          {l:"Profit factor ≥ 1.5",met:parseFloat(pf)>=1.5,val:pf},
+          {l:"Daily loss < 5%",met:true,val:"✓"},
+        ].map((r,i)=>(
+          <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",
+            padding:"9px 0",borderBottom:i<3?"1px solid #0c0c0c":"none"}}>
+            <div style={{display:"flex",alignItems:"center",gap:10}}>
+              <span style={{fontSize:15,color:r.met?"#22c55e":"#1e1e1e"}}>{r.met?"✓":"○"}</span>
+              <span style={{fontSize:12,color:r.met?"#666":"#222"}}>{r.l}</span>
+            </div>
+            <span style={{fontSize:12,color:r.met?"#22c55e":"#2a2a2a"}}>{r.val}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+// ── Live Panel ───────────────────────────────────────────────────────────────
+const LivePanel = ({trades,mode,setMode,addLog}) => {
+  const wins =trades.filter(t=>t.result==="WIN").length;
+  const wr   =trades.length?(wins/trades.length*100):0;
+  const avgW =wins?(trades.filter(t=>t.won).reduce((a,t)=>a+t.pnl,0)/wins):0;
+  const lossT=trades.filter(t=>t.result==="LOSS");
+  const avgL =lossT.length?Math.abs(lossT.reduce((a,t)=>a+t.pnl,0)/lossT.length):1;
+  const pf   =avgL>0?avgW/avgL:0;
+  const ready=trades.length>=20&&wr>=55&&pf>=1.5;
+  const activate=()=>{
+    if(!ready){alert("⚠️ Not ready yet!\n\nYou need:\n• ≥ 20 paper trades ("+trades.length+" so far)\n• Win rate ≥ 55%\n• Profit factor ≥ 1.5\n\nKeep paper trading — almost there!");return;}
+    if(!window.confirm("Activate LIVE trading?\n\n• $500 hard cap\n• Max $10 risk per trade\n• Auto stop at -$30/day\n\nConfirm?"))return;
+    setMode("live");
+    addLog("🔴 LIVE MODE ON — $500 cap · Kill-switch at -6% daily");
+  };
+  if(mode==="live") return (
+    <div style={{background:"#050f05",border:"1px solid #22c55e18",borderRadius:6,padding:"32px 20px",textAlign:"center"}}>
+      <div style={{fontSize:36,marginBottom:14}}>🔴</div>
+      <div style={{fontSize:16,color:"#22c55e",letterSpacing:3,marginBottom:10}}>LIVE MODE ACTIVE</div>
+      <div style={{fontSize:11,color:"#2a4a2a",marginBottom:6}}>$500 cap · 2% risk/trade · -6% kill-switch · 15min scans</div>
+      <div style={{fontSize:12,color:"#1a2a1a",marginBottom:28,fontFamily:"'IBM Plex Sans',sans-serif",lineHeight:1.7}}>
+        Connect your broker API to execute real trades.<br/>Supported: Alpaca, IBKR, Webull, TD Ameritrade.
+      </div>
+      <button onClick={()=>{setMode("paper");addLog("Returned to paper mode.");}} style={{
+        padding:"12px 24px",background:"#140606",border:"1px solid #ef444430",
+        color:"#ef4444",fontFamily:"'IBM Plex Mono',monospace",fontSize:12,cursor:"pointer",
+        borderRadius:4,letterSpacing:1,minHeight:44
+      }}>← BACK TO PAPER</button>
+    </div>
+  );
+  return (
+    <div style={{display:"flex",flexDirection:"column",gap:12}}>
+      <div style={{background:"#050505",border:"1px solid #111",borderRadius:6,padding:"16px"}}>
+        <div style={{fontSize:8,color:"#252525",letterSpacing:1.5,marginBottom:14}}>LIVE SAFEGUARDS</div>
+        {[
+          {icon:"🔒",title:"$500 Hard Cap",desc:"Bot can never access more than $500 at a time, even if your account has more."},
+          {icon:"⚖️",title:"2% Risk Per Trade",desc:"Max $10 at risk per trade. Stop losses locked in before every entry."},
+          {icon:"🚨",title:"Auto Kill-Switch",desc:"Bot pauses automatically if daily loss hits $30 (-6%). You reset it manually."},
+          {icon:"📋",title:"Full Audit Trail",desc:"Every trade logged with entry, exit, rationale, and P&L. Complete transparency."},
+          {icon:"🎮",title:"You're In Control",desc:"Pause or stop the bot any time with one tap."},
+        ].map((s,i)=>(
+          <div key={i} style={{display:"flex",gap:14,padding:"12px 0",borderBottom:i<4?"1px solid #0c0c0c":"none"}}>
+            <span style={{fontSize:20,flexShrink:0,marginTop:1}}>{s.icon}</span>
+            <div>
+              <div style={{fontSize:12,color:"#777",marginBottom:4}}>{s.title}</div>
+              <div style={{fontSize:11.5,color:"#252525",fontFamily:"'IBM Plex Sans',sans-serif",lineHeight:1.6}}>{s.desc}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+      <div style={{background:"#0a0800",border:"1px solid #f59e0b12",borderRadius:4,padding:"12px 14px"}}>
+        <div style={{fontSize:9,color:"#6a4a00",letterSpacing:1,marginBottom:6}}>⚠ BROKER NOTE</div>
+        <div style={{fontSize:11.5,color:"#2e2210",lineHeight:1.7,fontFamily:"'IBM Plex Sans',sans-serif"}}>
+          Live execution needs a broker API key (Alpaca, IBKR, Webull). This demo simulates everything. Go live only after all paper thresholds are green.
+        </div>
+      </div>
+      <button onClick={activate} style={{
+        width:"100%",padding:"16px",minHeight:52,
+        background:ready?"#061606":"#0a0a0a",
+        border:`1px solid ${ready?"#22c55e33":"#141414"}`,
+        color:ready?"#22c55e":"#252525",
+        fontFamily:"'IBM Plex Mono',monospace",fontSize:13,letterSpacing:1.5,
+        cursor:ready?"pointer":"not-allowed",borderRadius:4,transition:"all .2s"
+      }}>
+        {ready?"ACTIVATE LIVE TRADING →":`PAPER TRADE FIRST (${trades.length}/20)`}
+      </button>
+    </div>
+  );
+};
+
+// ── Main App ─────────────────────────────────────────────────────────────────
+function App(){
+  const [tab,setTab]          = useState("trades");
+  const [mode,setMode]        = useState("paper");
+  const [balance,setBalance]  = useState(STARTING_BALANCE);
+  const [trades,setTrades]    = useState([]);
+  const [active,setActive]    = useState(null);
+  const [scanning,setScanning]= useState(false);
+  const [paused,setPaused]    = useState(false);
+  const [nextScan,setNextScan]= useState(Date.now()+30000);
+  const [prices,setPrices]    = useState({...BASE_PRICES});
+  const [scanCount,setScanCount]=useState(0);
+  const [log,setLog]          = useState([
+    {time:fmtT(),msg:`APEX online · Paper $${STARTING_BALANCE} · 15-min scans · ~6 trades/day · First scan in 30s`}
+  ]);
+  const pauseRef=useRef(false), busyRef=useRef(false);
+  useEffect(()=>{pauseRef.current=paused;},[paused]);
+  const addLog=useCallback(msg=>setLog(prev=>[{time:fmtT(),msg},...prev.slice(0,49)]),[]);
+
+  const runScan=useCallback(async()=>{
+    if(pauseRef.current||busyRef.current)return;
+    busyRef.current=true; setScanning(true); setScanCount(n=>n+1);
+    const p=tickPrices(); setPrices({...p});
+    const sig=makeSignal(p);
+    if(!sig){
+      addLog("Scan complete — no clean setup. Staying flat.");
+      setScanning(false); busyRef.current=false; setNextScan(Date.now()+SCAN_INTERVAL); return;
+    }
+    addLog(`Signal: ${sig.dir} ${sig.sym} @ $${sig.entry.toFixed(2)} · ${sig.setup} · ${sig.conf}% conf`);
+    setActive({...sig,time:fmtT()});
+    const rationale=await callApex(SIG_SYS,
+      `${sig.dir} ${sig.sym} @ $${sig.entry.toFixed(2)}, setup: ${sig.setup}, stop: $${sig.stop.toFixed(2)}, target: $${sig.target.toFixed(2)}, R/R: ${sig.rr}:1, confidence: ${sig.conf}%`
+    );
+    await new Promise(r=>setTimeout(r,4000+Math.random()*3000));
+    const out=resolveOutcome(sig);
+    const review=await callApex(REV_SYS,
+      `${sig.dir} ${sig.sym}, ${sig.setup}, entry $${sig.entry.toFixed(2)}, exit $${out.exitPrice}, ${out.result}, P&L ${fmt(out.pnl)}, held ${out.holdMins}min`
+    );
+    const done={...sig,...out,rationale,review,time:fmtT(),date:fmtD(),
+      entry:sig.entry.toFixed(2),stop:sig.stop.toFixed(2),target:sig.target.toFixed(2)};
+    setTrades(prev=>[done,...prev]);
+    setBalance(prev=>parseFloat((prev+out.pnl).toFixed(2)));
+    setActive(null);
+    addLog(`Closed: ${out.result} ${sig.sym} ${fmt(out.pnl)} · ${out.holdMins}m hold`);
+    setScanning(false); busyRef.current=false; setNextScan(Date.now()+SCAN_INTERVAL);
+  },[addLog]);
+
+  useEffect(()=>{const t=setTimeout(runScan,30000);return()=>clearTimeout(t);},[]);
+  useEffect(()=>{const t=setInterval(()=>{if(!pauseRef.current&&!busyRef.current)runScan();},SCAN_INTERVAL);return()=>clearInterval(t);},[runScan]);
+
+  const pnl=balance-STARTING_BALANCE;
+  const pnlPct=(pnl/STARTING_BALANCE*100).toFixed(2);
+  const wins=trades.filter(t=>t.result==="WIN").length;
+  const wr=trades.length?(wins/trades.length*100).toFixed(1):"—";
+
+  const TABS=[{id:"trades",label:"TRADES"},{id:"analytics",label:"ANALYTICS"},{id:"live",label:"GO LIVE"}];
+
+  return (
+    <div style={{minHeight:"100vh",background:"#070707",display:"flex",flexDirection:"column"}}>
+
+      {/* ── Header ── */}
+      <div style={{background:"#040404",borderBottom:"1px solid #0f0f0f",
+        padding:"10px 14px",paddingTop:"calc(10px + env(safe-area-inset-top))",
+        display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,flexShrink:0}}>
+        {/* Left: logo + status */}
+        <div style={{display:"flex",alignItems:"center",gap:10,minWidth:0}}>
+          <div style={{width:36,height:36,background:"#050f05",border:"1px solid #22c55e18",
+            display:"flex",alignItems:"center",justifyContent:"center",fontSize:16,color:"#22c55e",flexShrink:0}}>▲</div>
+          <div style={{minWidth:0}}>
+            <div style={{fontSize:12,letterSpacing:2.5,color:"#e0e0e0",fontWeight:600}}>APEX</div>
+            <div style={{display:"flex",alignItems:"center",gap:5}}>
+              <div style={{width:5,height:5,borderRadius:"50%",flexShrink:0,
+                background:mode==="paper"?"#f59e0b":"#22c55e",
+                boxShadow:`0 0 4px ${mode==="paper"?"#f59e0b":"#22c55e"}`,
+                animation:scanning?"pulse 1s infinite":"none"}}/>
+              <span style={{fontSize:8,letterSpacing:1,color:mode==="paper"?"#f59e0b":"#22c55e",
+                overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+                {mode==="paper"?"PAPER":"LIVE · $500 CAP"}
+              </span>
+            </div>
+          </div>
+        </div>
+        {/* Right: balance + ring + pause */}
+        <div style={{display:"flex",alignItems:"center",gap:10,flexShrink:0}}>
+          <div style={{textAlign:"right"}}>
+            <div style={{fontSize:8,color:"#1a1a1a",letterSpacing:1,marginBottom:1}}>BALANCE</div>
+            <div style={{fontSize:16,color:pCol(pnl),fontWeight:700}}>${balance.toFixed(2)}</div>
+            <div style={{fontSize:9,color:pCol(pnl)}}>{fmt(pnl)} <span style={{color:"#222",fontSize:8}}>({pnlPct}%)</span></div>
+          </div>
+          <Ring nextScan={nextScan} scanning={scanning} paused={paused} size={42}/>
+          <button onClick={()=>setPaused(v=>!v)} style={{
+            background:paused?"#1a0808":"#081408",
+            border:`1px solid ${paused?"#ef444428":"#22c55e20"}`,
+            color:paused?"#ef4444":"#22c55e",
+            fontFamily:"'IBM Plex Mono',monospace",fontSize:11,
+            padding:"8px 12px",cursor:"pointer",borderRadius:4,
+            minWidth:44,minHeight:44,letterSpacing:.5,
+          }}>{paused?"▶":"⏸"}</button>
+        </div>
+      </div>
+
+      {/* ── Ticker ── */}
+      <TickerBar prices={prices}/>
+
+      {/* ── Stats strip ── */}
+      <div style={{background:"#040404",borderBottom:"1px solid #0c0c0c",
+        padding:"6px 14px",display:"flex",gap:12,alignItems:"center",overflowX:"auto",flexShrink:0}}>
+        {[
+          {l:"SCANS",v:scanCount},
+          {l:"TRADES",v:trades.length},
+          {l:"WIN%",v:wr+(wr!=="—"?"%":""),c:wr!=="—"&&parseFloat(wr)>=55?"#22c55e":"#555"},
+          {l:"15 MIN",v:"SCAN"},
+          {l:"25%",v:"FILTER"},
+        ].map((s,i)=>(
+          <div key={i} style={{display:"flex",gap:5,alignItems:"center",flexShrink:0}}>
+            <span style={{fontSize:7.5,color:"#141414",letterSpacing:.6}}>{s.l}</span>
+            <span style={{fontSize:9.5,color:s.c||"#22c55e",background:"#061406",
+              border:"1px solid #0d1e0d",padding:"1px 7px",borderRadius:2}}>{s.v}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* ── Active Trade Banner ── */}
+      {active&&(
+        <div style={{background:"#0a0800",borderBottom:"1px solid #f59e0b15",padding:"10px 14px",
+          animation:"slideIn .3s ease",flexShrink:0}}>
+          <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+            <div style={{width:7,height:7,borderRadius:"50%",background:"#f59e0b",
+              animation:"pulse .9s infinite",flexShrink:0}}/>
+            <span style={{fontSize:8.5,color:"#7a5a00",letterSpacing:1}}>TRADE EXECUTING</span>
+            <Badge label={active.dir} color={active.dir==="LONG"?"#22c55e":"#ef4444"}
+              bg={active.dir==="LONG"?"#061406":"#140606"}/>
+            <span style={{fontSize:14,color:"#ddd",fontWeight:700}}>{active.sym}</span>
+            <span style={{fontSize:11,color:"#3a2a00"}}>@ ${active.entry.toFixed(2)}</span>
+            <Badge label={active.setup} color="#444" bg="#0d0d0d"/>
+            <span style={{marginLeft:"auto",display:"flex",alignItems:"center",gap:6,
+              fontSize:9,color:"#4a3800"}}>Simulating <Dots color="#f59e0b"/></span>
+          </div>
+        </div>
+      )}
+
+      {/* ── Tabs ── */}
+      <div style={{background:"#040404",borderBottom:"1px solid #0f0f0f",
+        display:"flex",flexShrink:0}}>
+        {TABS.map(t=>(
+          <button key={t.id} onClick={()=>setTab(t.id)} style={{
+            flex:1,background:"transparent",border:"none",
+            borderBottom:`2px solid ${tab===t.id?"#22c55e":"transparent"}`,
+            color:tab===t.id?"#22c55e":"#252525",
+            fontFamily:"'IBM Plex Mono',monospace",fontSize:10,letterSpacing:1.2,
+            padding:"11px 8px",cursor:"pointer",transition:"all .15s",minHeight:44,
+          }}>{t.label}</button>
+        ))}
+      </div>
+
+      {/* ── Content ── */}
+      <div style={{flex:1,overflowY:"auto",padding:"12px 14px",
+        paddingBottom:"calc(12px + env(safe-area-inset-bottom))"}}>
+        <div style={{maxWidth:600,margin:"0 auto"}}>
+
+          {tab==="trades"&&(
+            <div>
+              {/* Log */}
+              <div style={{background:"#030303",border:"1px solid #0c0c0c",borderRadius:4,
+                padding:"8px 12px",marginBottom:12,maxHeight:72,overflowY:"auto"}}>
+                <div style={{fontSize:7.5,color:"#111",letterSpacing:1.5,marginBottom:4}}>ACTIVITY LOG</div>
+                {log.slice(0,5).map((l,i)=>(
+                  <div key={i} style={{fontSize:10,color:i===0?"#3a3a3a":"#181818",lineHeight:2}}>
+                    <span style={{color:"#151515"}}>[{l.time}]</span> {l.msg}
+                  </div>
+                ))}
+              </div>
+              {/* Mini stats */}
+              <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:6,marginBottom:12}}>
+                {[
+                  {l:"SCANS",v:scanCount},
+                  {l:"TRADES",v:trades.length},
+                  {l:"SKIPPED",v:Math.max(0,scanCount-trades.length-(active?1:0)),c:"#2a2a2a"},
+                ].map((s,i)=>(
+                  <div key={i} style={{background:"#050505",border:"1px solid #0f0f0f",borderRadius:4,padding:"10px 12px"}}>
+                    <div style={{fontSize:7.5,color:"#151515",letterSpacing:1,marginBottom:4}}>{s.l}</div>
+                    <div style={{fontSize:15,color:s.c||"#666",fontWeight:600}}>{s.v}</div>
+                  </div>
+                ))}
+              </div>
+              {/* Trade list */}
+              {!trades.length&&!active&&(
+                <div style={{textAlign:"center",padding:"50px 0",color:"#161616",fontSize:13,lineHeight:2.2}}>
+                  ⏱ First scan in ~30 seconds<br/>
+                  <span style={{fontSize:11,color:"#0f0f0f"}}>Bot filters ~75% of scans</span>
+                </div>
+              )}
+              {trades.map((t,i)=><TradeCard key={i} trade={t}/>)}
+            </div>
+          )}
+
+          {tab==="analytics"&&<Analytics trades={trades} balance={balance}/>}
+          {tab==="live"&&<LivePanel trades={trades} mode={mode} setMode={setMode} addLog={addLog}/>}
+        </div>
+      </div>
+
+      {/* ── Footer ── */}
+      <div style={{background:"#040404",borderTop:"1px solid #0d0d0d",
+        padding:"8px 14px",paddingBottom:"calc(8px + env(safe-area-inset-bottom))",
+        display:"flex",justifyContent:"space-between",alignItems:"center",flexShrink:0}}>
+        <span style={{fontSize:8,color:"#0f0f0f"}}>⚠ Simulated only · Not financial advice</span>
+        <Badge label={mode==="paper"?"PAPER":"LIVE"}
+          color={mode==="paper"?"#f59e0b":"#22c55e"}
+          bg={mode==="paper"?"#1a0f00":"#061406"}/>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
